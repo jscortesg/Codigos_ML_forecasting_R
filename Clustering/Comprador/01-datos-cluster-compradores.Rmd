@@ -1,0 +1,212 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Datos clúster compradores"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+
+# Datos depurados
+
+- Estos datos fueron obtenidos a través de la depuración e intragación de datos. Esta base de datos contiene la siguiente información:
+  - Convocatorias
+  - Análisis comercial
+  - Calificación de riesgo de mercado
+  - Indexación de precios (automatizado)
+
+```{r}
+datos <- 
+  read_csv("../../backup-antiguo/datos/procesados/data_precios_indexados.csv")
+
+datos %>% head()
+```
+
+# Descripción de variables 
+
+- Se derivan las siguientes variables para cada comprador que está presente en un mercado específico:
+  - **total_convocatorias:** total de convocatorias por el comprador.
+  - **min_year:** mínimo año de convocatoria.
+  - **max_year:** máximo año de convocatoria. 
+  - **total_solicitada:** total de energía solicitada
+  - **total_adjudicada:** total de energía adjudicada.
+  - **total_ofertada:** total de energía que le han ofertado.
+  - **proporcion_adjudicacion:** proporción de la energía ofertada que fue adjudicada.
+  - **proporcion_solicitada:** proporción de la energía solicitada que fue adjudicada.
+  - **total_vendedores:** total de vendedores con los cuales comercializa el comprador.
+  - **minimo_precio_indexado:** mínimo valor de precio (indexado) al que compra energía
+  - **maximo_precio_indexado:** máximo valor de precio (indexado) al que compra energía
+  - **promedio_precio_indexado:** promedio del valor de precio (indexado) al que compra energía
+  - **mediana_precio_indexado:** mediana del valor de precio (indexado) al que compra energía
+  - **coefVar_precio_indexado:** coeficiente de variación del valor de precio (indexado) al que compra energía
+  - **EnergiaSolicitada_Mes[1, 2, ..., 12]:** promedio de energía solicitada en cada mes para cada comprador.
+  - **TipoModalidad_[PG, PC, PD]:** tres variables con el conteo de convocatorias para el tipo de modalidad en cada comprador.  
+  - **TipoOferta_[A, M, I, V]:** cuatro variables con el conteo de convocatorias para el tipo de oferta en cada comprador.
+  - **Condicion_[Curva, Plana]:** dos variables con el conteo de convocatorias para la condición en cada comprador.
+  - **Oferta_[Completa, Incompleta, NoAdjudicada]:** tres variables con información del número de ofertas (períodos) con adjudicación completa, incompleta y no adjudicación, para cada comprador.
+  - **Riesgo:** cuatro variables (*CalidadCrediticiaContraparte_Name*, *DefaultPago*,
+  *RiesgoMercado*, *NivelRiesgo*) para la calificación de cada comprador. Algunos quedan con NA porque no tienen dicha calificación.
+  - **precio_ultimo_year:** precio promedio (indexado) del último año para cada comprador.
+  - **total_adjudicada_ultimo_year:** total de energía adjudicada en el último año para cada comprador.
+  - **total_ofertada_ultimo_year:** total de energía ofertada en el último año para cada comprador.
+  - **total_convocatorias_ultimo_year:** total de convocatorias en el último año para cada comprador.
+  - **prop_adjudicada_ultimo_year:** proporción de adjudicación en el último año para cada comprador.
+
+# Datos clúster compradores
+
+```{r}
+# Resumen por mes: resumen del total de energía solicitada por comprador en cada mes.
+resumen_mes_comprador <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>% 
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>% 
+  group_by(new_id_comprador, idTipoMercado, NroMes) %>% 
+  summarise(total_solicitada = mean(EnergiaSolicitada, na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  mutate(NroMes = str_c("EnergiaSolicitada_Mes", NroMes)) %>%
+  pivot_wider(names_from = NroMes, values_from = total_solicitada, values_fill = 0)
+
+# Resumen tipo de modalidad: total de convocatorias de cada modalidad en la que
+# ha participado cada comprador.
+resumen_tipoModalidad_comprador <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>% 
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>% 
+  group_by(new_id_comprador, nmConvocatoria, idTipoMercado, idTipoModalidad) %>% 
+  count() %>% 
+  ungroup() %>% 
+  group_by(new_id_comprador, idTipoMercado, idTipoModalidad) %>% 
+  summarise(total_convocatorias = sum(length(levels(as.factor(nmConvocatoria))))) %>% 
+  ungroup() %>% 
+  mutate(idTipoModalidad = str_c("TipoModalidad_", idTipoModalidad)) %>% 
+  pivot_wider(names_from = idTipoModalidad, values_from = total_convocatorias, values_fill = 0)
+
+# Resumen tipo oferta: total de convocatorias de cada tipo de oferta en la que
+# ha participado cada comprador.
+resumen_tipoOferta_comprador <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>%  
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>% 
+  group_by(new_id_comprador, nmConvocatoria, idTipoMercado, idTipoOferta) %>% 
+  count() %>% 
+  ungroup() %>% 
+  group_by(new_id_comprador, idTipoMercado, idTipoOferta) %>% 
+  summarise(total_convocatorias = sum(length(levels(as.factor(nmConvocatoria))))) %>% 
+  ungroup() %>% 
+  mutate(idTipoOferta = str_c("TipoOferta_", idTipoOferta)) %>% 
+  pivot_wider(names_from = idTipoOferta, values_from = total_convocatorias, values_fill = 0)
+
+# Resumen por condición: total de convocatorias de cada condición (plana o curva) en la que
+# ha participado cada comprador.
+resumen_condicion_comprador <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>%  
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>% 
+  group_by(new_id_comprador, nmConvocatoria, idTipoMercado, Condicion) %>% 
+  count() %>% 
+  ungroup() %>% 
+  group_by(new_id_comprador, idTipoMercado, Condicion) %>% 
+  summarise(total_convocatorias = sum(length(levels(as.factor(nmConvocatoria))))) %>% 
+  ungroup() %>% 
+  mutate(Condicion = str_c("Condicion_", Condicion)) %>% 
+  pivot_wider(names_from = Condicion, values_from = total_convocatorias, values_fill = 0)
+
+# Resumen por adjudicación: resumen para saber cuántas ofertas fueron adjudicadas
+# completas, incompletas y no adjudicadas por el comprador
+resumen_adjudicacion_comprador <- datos %>% 
+  mutate(ganado = if_else(
+    EnergiaAdjudicada == EnergiaOfertada | EnergiaAdjudicada > EnergiaOfertada,
+    true = "Completa",
+    false = if_else(
+      EnergiaAdjudicada > 0 & EnergiaAdjudicada < EnergiaOfertada,
+      true = "Incompleta",
+      false = "NoAdjudicada"
+    )
+  ),
+  new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>% 
+  group_by(new_id_comprador, idTipoMercado, ganado) %>% 
+  count() %>% 
+  ungroup() %>% 
+  mutate(ganado = str_c("Oferta_", ganado)) %>% 
+  pivot_wider(names_from = ganado, values_from = n, values_fill = 0)
+
+# Información de riesgo: información de calificación de riesgo para cada comprador
+riesgo_compradores <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>% 
+  distinct(new_id_comprador, .keep_all = TRUE) %>% 
+  select(new_id_comprador, CalidadCrediticiaContraparte_Name:NivelRiesgo)
+
+# Resumen último año:
+resumen_ultimo_year_compradores <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>%  
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>%  
+  group_by(new_id_comprador, idTipoMercado) %>% 
+  mutate(max_fecha = max(idTiempoBasePrecioOferta, na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  mutate(bandera = if_else(max_fecha == idTiempoBasePrecioOferta, true = "si",
+                           false = "no")) %>% 
+  filter(bandera == "si") %>% 
+  group_by(new_id_comprador, idTipoMercado) %>%
+  summarise(precio_ultimo_year = mean(precio_indexado, na.rm = TRUE),
+            total_adjudicada_ultimo_year = sum(EnergiaAdjudicada, na.rm = TRUE),
+            total_ofertada_ultimo_year = sum(EnergiaOfertada, na.rm = TRUE),
+            total_convocatorias_ultimo_year = sum(length(levels(as.factor(nmConvocatoria)))),
+            prop_adjudicada_ultimo_year = total_adjudicada_ultimo_year / total_ofertada_ultimo_year
+            ) %>% 
+  ungroup()
+  
+# Datos completos para compradores de energía
+df_compradores <- datos %>% 
+  mutate(new_id_comprador = str_c(idAgenteComprador, "-", nmAgenteComprador)) %>% 
+  relocate(nmConvocatoria, new_id_comprador, everything()) %>% 
+  group_by(new_id_comprador, idTipoMercado) %>% 
+  summarise(total_convocatorias = sum(length(levels(as.factor(nmConvocatoria)))),
+            min_year = min(Año, na.rm = TRUE),
+            max_year = max(Año, na.rm = TRUE),
+            total_solicitada = sum(EnergiaSolicitada, na.rm = TRUE),
+            total_adjudicada = sum(EnergiaAdjudicada, na.rm = TRUE),
+            total_ofertada = sum(EnergiaOfertada, na.rm = TRUE),
+            proporcion_adjudicacion = total_adjudicada / total_ofertada,
+            proporcion_solicitada = total_adjudicada / total_solicitada,
+            total_vendedores = sum(length(levels(as.factor(idAgenteVendedor)))),
+            minimo_precio_indexado = min(precio_indexado, na.rm = TRUE),
+            maximo_precio_indexado = max(precio_indexado, na.rm = TRUE),
+            promedio_precio_indexado = mean(precio_indexado, na.rm = TRUE),
+            mediana_precio_indexado = median(precio_indexado, na.rm = TRUE),
+            coefVar_precio_indexado = sd(precio_indexado, na.rm = TRUE)
+            / promedio_precio_indexado) %>% 
+  ungroup() %>% 
+  left_join(resumen_mes_comprador) %>% 
+  left_join(resumen_tipoModalidad_comprador) %>% 
+  left_join(resumen_tipoOferta_comprador) %>% 
+  left_join(resumen_condicion_comprador) %>% 
+  left_join(resumen_adjudicacion_comprador) %>% 
+  left_join(riesgo_compradores) %>% 
+  left_join(resumen_ultimo_year_compradores) %>% 
+  mutate(NivelRiesgo = NivelRiesgo / 100)
+
+df_compradores
+```
+
+# Exportando datos
+
+```{r, eval=FALSE}
+writexl::write_xlsx(df_compradores,
+                    path = "../data/compradores_cluster.xlsx")
+```
+

@@ -1,0 +1,62 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "generacion en contratos - modelación (2 mejores modelos por agente)"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(plotly)
+library(bonsai)
+library(tidymodels)
+library(modeltime)
+library(tidyverse)
+library(timetk)
+library(xgboost)
+library(dials)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+
+
+```{r}
+
+resultado_modelos <- read_rds("../02-modelos/modelos_generacion.Rds")
+```
+
+
+## Métricas
+
+```{r}
+resultado_modelos %>% 
+  extract_nested_test_accuracy() %>%
+  filter(!is.na(mape)) %>%  # Filtra los resultados con MAPE no NA  
+  table_modeltime_accuracy(.interactive = TRUE)
+```
+# Pronóstico
+
+```{r}
+resultado_modelos %>% 
+  filter(agente == "EMUG") %>% 
+  #modeltime_nested_forecast(h = 60, include_actual = FALSE)
+  modeltime_nested_forecast(h = 36, include_actual = FALSE)%>% 
+  plot_modeltime_forecast()
+```

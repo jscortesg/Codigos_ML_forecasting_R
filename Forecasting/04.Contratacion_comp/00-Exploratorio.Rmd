@@ -1,0 +1,114 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Compras en contratos - exploratorio"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(plotly)
+
+library(tidymodels)
+library(modeltime)
+library(tidyverse)
+library(timetk)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+# Datos modelación {.tabset .tabset-fade .tabset-pills}
+
+## Actuales
+
+- Se filtran agentes susceptilbles de modelación. Estos agentes fueron determinados por Juan Carlos
+- Rango de fechas: 01 de enero de 2009 hasta 01 de diciembre de 2022.
+- Se filtran agentes que tengan mínimo 12 datos (1 año de información) en un mercado específico.
+- Por medio de gráficos de series temporales se identifican algunos agentes adicionales que no serán tenidos en cuenta, ya sea por carencia de datos o porque en algún momento se dejó de tener información de estos agentes.
+- Se filtran series temporales que tengan información hasta la última fecha, es decir, 01 de diciembre de 2022.
+- Se filtran registros con compras mayor a cero.
+- 92 agentes en total para modelar después de aplicar los filtros previos
+
+
+```{r}
+# Filtro de agentes con mínimo 12 datos (1 año) de información
+agentes_filtro1 <-
+  #read_excel("../data/Resultados Scripts - Daniela2.xlsx", sheet = "Compras en Contratos") %>% 
+  read_csv("Activos.csv")
+  mutate(fecha = ymd(IDDTiempo)) %>% 
+  select(fecha, agente = CodAgente, compras = valor) %>% 
+  count(agente, sort = T) %>% 
+  filter(n >= 12) %>% 
+  pull(agente)
+
+agentes_filtro2 <-
+  #read_excel("../data/Resultados Scripts - Daniela2.xlsx", sheet = "Compras en Contratos") %>%  
+  read_csv("Activos.csv")
+  mutate(fecha = ymd(IDDTiempo)) %>% 
+  select(fecha, agente = CodAgente, compras = valor) %>%  
+  group_by(agente) %>% 
+  summarise(max_fecha = max(fecha, na.rm = TRUE)) %>% 
+  ungroup() %>% 
+  filter(max_fecha == "2022-12-01") %>% 
+  pull(agente)
+
+compras <-
+  #read_excel("../data/Resultados Scripts - Daniela2.xlsx", sheet = "Compras en Contratos") %>%  
+  read_csv("Activos.csv")
+  mutate(fecha = ymd(IDDTiempo)) %>% 
+  select(fecha, agente = CodAgente, compras = valor) %>%    
+  filter(agente %in% agentes_filtro1) %>% 
+  filter(agente %in% agentes_filtro2) %>% 
+  mutate(compras = as.numeric(compras))  %>% 
+  filter(compras > 0) 
+
+compras %>% head()
+```
+
+
+# Tamaño muestral {.tabset .tabset-fade .tabset-pills}
+
+## Actual
+
+- Total de agentes y número de registros:
+
+```{r}
+compras %>% 
+  #count(agente, sort = TRUE)
+  count(CodAgente, sort = TRUE)
+```
+
+
+# Series temporales {.tabset .tabset-fade .tabset-pills}
+
+## Actual
+
+```{r, fig.width=8, fig.height=60}
+compras %>%
+  group_by(agente) %>%
+  plot_time_series(.smooth = FALSE,
+    .date_var = fecha,
+    .value = compras,
+    .interactive = FALSE,
+    .facet_scales = "free",
+    .facet_ncol = 3
+  ) +
+  geom_smooth(se = FALSE)
+```
+

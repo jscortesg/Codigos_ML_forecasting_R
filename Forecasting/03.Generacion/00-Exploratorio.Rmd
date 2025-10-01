@@ -1,0 +1,132 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Generación de energía - exploratorio"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(plotly)
+
+library(tidymodels)
+library(modeltime)
+library(tidyverse)
+library(timetk)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+# Datos modelación {.tabset .tabset-fade .tabset-pills}
+
+## Actuales
+
+- Rango de fechas: 01 de enero de 2000 hasta 01 de diciembre de 2023.
+- Se filtran agentes que tengan mínimo 12 datos (1 año de información) en un mercado específico.
+- Por medio de gráficos de series temporales se identifican algunos agentes adicionales que no serán tenidos en cuenta, ya sea por carencia de datos o porque en algún momento se dejó de tener información de estos agentes.
+- Filtro series temporales que tengan información hasta la última fecha, es decir, 01 de diciembre de 2023.
+- Se filtran registros con generacion mayor a cero.
+- 67 Agentes en total para modelar después de aplicar los filtros previos.
+
+
+```{r}
+gen1 = read_csv("Generación real SIN 2000-2023_2.csv") %>%
+  select(-...1)
+names(gen1)
+```
+
+```{r}
+activos <- read_csv2("Activos.csv")
+
+# Datos de generación desde Sinergox
+generacion <-
+  #read_csv2("Generación real SIN 2000-2023.csv") |> 
+  #read_csv("Generación real SIN 2000-2023.csv") |> 
+  read_csv("Generación real SIN 2000-2023_2.csv") |> 
+  select(-...1) |>  # Eliminar la columna adicional
+  #rename(Agente = Values_code)
+  #mutate(fecha = as.character(fecha)) |>  # Convertir fecha a carácter
+  #pivot_longer(cols = -Agente, names_to = "fecha", values_to = "generacion") |> 
+  mutate(fecha = ymd(fecha),
+         Agente = str_trim(Agente)) |> 
+  rename(agente = Agente) |>
+  filter(agente %in% unique(activos$CodAgente)) |> 
+  mutate(year_es = year(fecha),
+         mes = month(fecha)) |> 
+  group_by(agente, year_es, mes) |> 
+  reframe(generacion = sum(generacion, na.rm = TRUE)) |> 
+  mutate(fecha = str_c(year_es, "-", mes, "-01"),
+         fecha = ymd(fecha)) |> 
+  select(agente, fecha, generacion)
+
+# Filtro de agentes con mínimo 12 datos (1 año) de información
+agentes_filtro1 <-
+  generacion %>% 
+  filter(generacion > 0) %>% 
+  filter(fecha <= "2023-12-01") %>% 
+  count(agente, sort = T) %>% 
+  filter(n >= 12) %>% 
+  pull(agente)
+
+agentes_filtro2 <-
+  generacion %>% 
+  filter(generacion > 0) %>% 
+  filter(fecha == "2023-12-01") %>% 
+  pull(agente)
+
+generacion <-
+  generacion %>%    
+  filter(agente %in% agentes_filtro1) %>% 
+  filter(agente %in% agentes_filtro2) %>% 
+  filter(generacion > 0) %>% 
+  filter(fecha <= "2023-12-01")
+
+generacion %>% head()
+```
+
+
+# Tamaño muestral {.tabset .tabset-fade .tabset-pills}
+
+## Actual
+
+- Total de agentes y número de registros:
+
+```{r}
+generacion %>% 
+  count(agente, sort = TRUE)
+```
+
+
+# Series temporales {.tabset .tabset-fade .tabset-pills}
+
+## Actual
+
+```{r, fig.width=8, fig.height=60}
+generacion %>%
+  group_by(agente) %>%
+  plot_time_series(.smooth = FALSE,
+    .date_var = fecha,
+    .value = generacion,
+    .interactive = FALSE,
+    .facet_scales = "free",
+    .facet_ncol = 3
+  ) +
+  geom_smooth(se = FALSE)
+```
+

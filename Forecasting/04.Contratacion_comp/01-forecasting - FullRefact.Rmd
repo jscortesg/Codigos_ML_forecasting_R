@@ -1,0 +1,726 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "compras en contratos - modelación"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(plotly)
+library(bonsai)
+library(tidymodels)
+library(modeltime)
+library(tidyverse)
+library(timetk)
+library(xgboost)
+library(dials)
+library(ggplot2)
+library(dplyr)
+library(writexl)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+# Datos modelación
+
+- Rango de fechas: 01 de enero de 2009 hasta 01 de diciembre de 2024.
+- Se filtran agentes que tengan mínimo 12 datos (1 año de información) en un mercado específico.
+- Por medio de gráficos de series temporales se identifican algunos agentes adicionales que no serán tenidos en cuenta, ya sea por carencia de datos o porque en algún momento se dejó de tener información de estos agentes.
+- Filtro series temporales que tengan información hasta la última fecha, es decir, 01 de diciembre de 2024.
+- Se filtran registros con compras mayor a cero.
+- 100 Agentes en total para modelar después de aplicar los filtros previos
+
+```{r}
+activos <- read_csv("Activos.csv") # Extraído desde api XM
+
+fecha_max = "2024-12-01"
+
+compras <-
+  read_csv("compras_contratos_2000_2023.csv") %>%
+  select(-c(1, 2)) %>%
+  rename(agente = Values_code, fecha = Date) %>%
+  pivot_longer(cols = -c(agente, fecha)) %>%
+  mutate(agente = str_replace_all(agente, "CDSC", "ENDC")) %>%
+  group_by(agente, fecha) %>%
+  summarise(compras = sum(value, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(
+    year_es = year(fecha),
+    mes = month(fecha),
+    fecha2 = str_c(year_es, "-", mes, "-", "01")
+  ) %>%
+  group_by(agente, fecha2) %>%
+  summarise(compras = sum(compras, na.rm = TRUE)) %>%
+  ungroup() %>%
+  mutate(fecha2 = ymd(fecha2)) %>%
+  select(agente, fecha = fecha2, compras) |>
+  filter(agente %in% unique(activos$CodAgente))
+
+# Filtro de agentes con mínimo 12 datos (1 año) de información
+agentes_filtro1 <-
+  compras %>% 
+  filter(fecha <= fecha_max) %>% 
+  filter(compras > 0) %>% 
+  count(agente, sort = T) %>% 
+  filter(n >= 12) %>% 
+  pull(agente)
+
+agentes_filtro2 <-
+  compras %>%  
+  filter(compras > 0) %>%
+  filter(fecha == fecha_max) %>% 
+  pull(agente)
+
+compras <-
+  compras %>%    
+  filter(agente %in% agentes_filtro1) %>% 
+  filter(agente %in% agentes_filtro2) %>% 
+  filter(fecha <= fecha_max) %>% 
+  filter(compras > 0) 
+
+compras %>% head()
+```
+
+# Modelación {.tabset .tabset-fade .tabset-pills}
+
+## Tamaño muestral
+
+- Total de agentes y número de registros:
+
+```{r}
+conteo <- compras %>% 
+  count(agente, sort = TRUE)
+
+conteo
+```
+
+
+
+## Series temporales
+
+```{r, fig.width=8, fig.height=60}
+compras %>%
+  filter(agente %in% conteo$agente) %>% 
+  group_by(agente) %>%
+  plot_time_series(.smooth = FALSE,
+    .date_var = fecha,
+    .value = compras,
+    .interactive = FALSE,
+    .facet_scales = "free",
+    .facet_ncol = 3
+  ) +
+  geom_smooth(se = FALSE)
+```
+
+
+## Modelos anidados (10 en total)
+
+
+```{r}
+# Tabla con configuración de anidamiento
+tabla_anidada <-
+  compras %>%
+  filter(agente %in% conteo$agente) %>% 
+  filter(fecha <= fecha_max) %>% 
+  extend_timeseries(.id_var = agente,
+                    .date_var = fecha,
+                    .length_future = 12*1) %>%
+  nest_timeseries(.id_var = agente,
+                  .length_future = 12*1) %>%
+  split_nested_timeseries(.length_test = 12)
+
+datos_entrenamiento <- extract_nested_train_split(tabla_anidada)
+
+# Para modelos temporales
+folds <- rolling_origin(
+  extract_nested_train_split(tabla_anidada),
+  initial = 36, assess = 12, skip = 6
+)
+
+```
+
+
+### Refactorización de workflows
+
+```{r}
+
+# workflow simple
+crear_workflow_simple <- function(modelo, datos) {
+  receta <- recipe(compras ~ fecha, data = datos)
+  
+  workflow() %>%
+    add_model(modelo) %>%
+    add_recipe(receta)
+}
+
+# workflow con boost
+# Función para crear workflow (ahora con control para eliminar fecha)
+crear_workflow_boost <- function(modelo, datos, eliminar_fecha = FALSE) {
+  receta <- recipe(compras ~ ., data = datos) %>%
+    step_timeseries_signature(fecha) %>%
+    { if (eliminar_fecha) step_rm(., fecha) else . } %>%  # Elimina fecha si es necesario
+    step_zv(all_predictors()) %>%
+    step_dummy(all_nominal_predictors(), one_hot = TRUE)
+  
+  workflow() %>%
+    add_model(modelo) %>%
+    add_recipe(receta)
+}
+
+# workflow con bayes
+ajustar_modelo_bayes <- function(workflow, folds, parametros, seed = 123) {
+  set.seed(seed)
+  
+  resultados <- tune_bayes(
+    workflow,
+    resamples = folds,
+    param_info = parametros,
+    initial = 10,
+    iter = 50,
+    metrics = metric_set(rmse, mape),
+    control = control_bayes(no_improve = 10, verbose = TRUE)
+  )
+  
+  mejor <- select_best(resultados, metric = "mape")
+  finalize_workflow(workflow, mejor)
+}
+
+# ajuste de modelos con tune grid y selección del mejor
+ajustar_modelo_grid <- function(workflow, folds, grid) {
+  resultados <- tune_grid(
+    workflow,
+    resamples = folds,
+    grid = grid,
+    metrics = metric_set(rmse, mape)
+  )
+  
+  mejor <- select_best(resultados, metric = "mape")
+  finalize_workflow(workflow, mejor)
+}
+
+```
+
+```{r}
+
+# Modelo 1: Prophet Aditivo y estacionalidad anual
+modelo_prophet_aditivo <- prophet_reg(
+  seasonality_yearly = TRUE,
+  seasonality_weekly = FALSE,
+  seasonality_daily = FALSE,
+  season = "additive"
+) %>% set_engine("prophet")
+
+wf_prophet_aditivo <- crear_workflow_simple(modelo_prophet_aditivo, datos_entrenamiento)
+
+resultados_prophet_aditivo <- fit_resamples(
+  wf_prophet_aditivo,
+  resamples = folds,
+  metrics = metric_set(rmse, mape)
+)
+
+mejor_prophet_aditivo <- select_best(resultados_prophet_aditivo, metric = "mape")
+wf_prophet_aditivo_final <- finalize_workflow(wf_prophet_aditivo, mejor_prophet_aditivo)
+
+```
+
+```{r}
+
+# Modelo 2: Prophet Multiplicativo y estacionalidad anual
+modelo_prophet_multiplicativo <- prophet_reg(
+  seasonality_yearly = TRUE,
+  seasonality_weekly = FALSE,
+  seasonality_daily = FALSE,
+  season = "multiplicative"
+) %>% set_engine("prophet")
+
+wf_prophet_multiplicativo <- crear_workflow_simple(modelo_prophet_multiplicativo, datos_entrenamiento)
+
+resultados_prophet_multiplicativo <- fit_resamples(
+  wf_prophet_multiplicativo,
+  resamples = folds,
+  metrics = metric_set(rmse, mape)
+)
+
+mejor_prophet_multiplicativo <- select_best(resultados_prophet_multiplicativo, metric = "mape")
+wf_prophet_multiplicativo_final <- finalize_workflow(wf_prophet_multiplicativo, mejor_prophet_multiplicativo)
+
+```
+
+```{r}
+
+# Modelo 3: Prophet XGBoost Aditivo y estacionalidad anual
+
+modelo_boost_prophet <- prophet_boost(
+  seasonality_yearly = TRUE,
+  seasonality_weekly = FALSE,
+  seasonality_daily = FALSE,
+  season = "multiplicative",
+  learn_rate = tune(),
+  trees = tune()
+) %>% set_engine("prophet_xgboost")
+
+wf_boost_prophet <- crear_workflow_boost(modelo_boost_prophet, datos_entrenamiento)
+
+parametros_boost_prophet <- parameters(wf_boost_prophet) %>%
+  update(
+    learn_rate = learn_rate(range = c(0.01, 0.3)),
+    trees = trees(range = c(500, 1500))
+  )
+
+wf_boost_prophet_final <- ajustar_modelo_bayes(
+  workflow = wf_boost_prophet,
+  folds = folds,
+  parametros = parametros_boost_prophet
+)
+```
+
+
+```{r}
+# Modelo 4: AutoArima
+
+# Evaluar todos los parámetros en la cuadrícula
+
+modelo_arima <- arima_reg() %>% set_engine("auto_arima")
+
+wf_arima <- crear_workflow_simple(modelo_arima, datos_entrenamiento)
+
+resultados_arima <- fit_resamples(
+  wf_arima,
+  resamples = folds,
+  metrics = metric_set(rmse, mape)
+)
+
+mejor_arima <- select_best(resultados_arima, metric = "mape")
+wf_arima_final <- finalize_workflow(wf_arima, mejor_arima)
+```
+
+
+```{r}
+
+# Modelo 5: AutoArima + XGBoost
+
+modelo_arima_boost <- arima_boost(
+  seasonal_period = 12,
+  trees = tune(),
+  learn_rate = tune()
+) %>% set_engine("arima_xgboost")
+
+wf_arima_boost <- crear_workflow_boost(modelo_arima_boost, datos_entrenamiento)
+
+parametros_arima_boost <- parameters(wf_arima_boost) %>%
+  update(
+    learn_rate = learn_rate(range = c(0.01, 0.3)),
+    trees = trees(range = c(500, 1500))
+  )
+
+wf_arima_boost_final <- ajustar_modelo_bayes(
+  workflow = wf_arima_boost,
+  folds = folds,
+  parametros = parametros_arima_boost
+)
+
+```
+
+```{r}
+
+# Modelo 6: Suavizamiento Exponencial ETS - Default
+
+modelo_ets_default <- exp_smoothing() %>% set_engine("ets")
+
+wf_ets_default <- crear_workflow_simple(modelo_ets_default, datos_entrenamiento)
+```
+
+
+```{r}
+# Modelo 7: Suavizamiento Exponencial ETS - Custom
+
+# ETS Custom (con tuning)
+modelo_ets_custom <- exp_smoothing(
+  seasonal_period  = 12,
+  error            = tune(),
+  trend            = tune(),
+  season           = tune()
+) %>% set_engine("ets")
+
+receta_ets_custom <- recipe(compras ~ fecha, datos_entrenamiento)
+
+wf_ets_custom <- workflow() %>%
+  add_model(modelo_ets_custom) %>%
+  add_recipe(receta_ets_custom)
+
+grilla_ets_custom <- expand.grid(
+  error = c("additive", "multiplicative"),
+  trend = c("additive"),
+  season = c("additive", "multiplicative")
+)
+
+wf_ets_custom_final <- ajustar_modelo_grid(
+  workflow = wf_ets_custom,
+  folds = folds,
+  grid = grilla_ets_custom
+)
+
+```
+
+```{r}
+
+# Modelo 8: STLM ARIMA
+
+modelo_stlm_arima <- seasonal_reg() %>% set_engine("stlm_arima")
+
+wf_stlmarima <- crear_workflow_simple(modelo_stlm_arima, datos_entrenamiento)
+```
+
+```{r}
+
+# Modelo 9: XGBoost
+
+modelo_xgb <- boost_tree(
+  trees = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  loss_reduction = tune(),
+  min_n = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("xgboost")
+
+wf_xgb_tune <- crear_workflow_boost(modelo_xgb, datos_entrenamiento, eliminar_fecha = TRUE)
+
+parametros_xgb <- parameters(wf_xgb_tune) %>%
+  update(
+    learn_rate = learn_rate(range = c(0.01, 0.3)),
+    trees = trees(range = c(200, 800)),
+    tree_depth = tree_depth(range = c(3, 9)),
+    loss_reduction = loss_reduction(range = c(0, 1)),
+    min_n = min_n(range = c(2, 10))
+  )
+
+wf_xgb_final <- ajustar_modelo_bayes(
+  workflow = wf_xgb_tune,
+  folds = folds,
+  parametros = parametros_xgb
+)
+
+```
+
+```{r}
+
+# Modelo 10: SNAIVE
+modelo_snaive <- naive_reg(seasonal_period = 12) %>% set_engine("snaive")
+
+wf_snaive <- crear_workflow_simple(modelo_snaive, datos_entrenamiento)
+```
+
+
+
+```{r}
+# Modelo 11: random forest
+
+modelo_rf <- rand_forest(
+  trees = tune(),
+  min_n = tune(),
+  mtry = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("randomForest")
+
+wf_rf_tune <- crear_workflow_boost(modelo_rf, datos_entrenamiento, eliminar_fecha = TRUE)
+
+parametros_rf <- parameters(wf_rf_tune) %>%
+  update(
+    trees = trees(range = c(200, 800)),
+    min_n = min_n(range = c(2, 10)),
+    mtry = mtry(range = c(2, 5))
+  )
+
+wf_rf_final <- ajustar_modelo_bayes(
+  workflow = wf_rf_tune,
+  folds = folds,
+  parametros = parametros_rf
+)
+```
+
+```{r}
+
+# Modelo 12: lightGBM
+modelo_lightgbm <- boost_tree(
+  trees = tune(),
+  tree_depth = tune(),
+  learn_rate = tune(),
+  loss_reduction = tune(),
+  min_n = tune()
+) %>%
+  set_mode("regression") %>%
+  set_engine("lightgbm")
+
+wf_lightgbm_tune <- crear_workflow_boost(modelo_lightgbm, datos_entrenamiento, eliminar_fecha = TRUE)
+
+parametros_lightgbm <- parameters(wf_lightgbm_tune) %>%
+  update(
+    trees = trees(range = c(200, 800)),
+    tree_depth = tree_depth(range = c(4, 8)),
+    learn_rate = learn_rate(range = c(0.01, 0.2)),
+    loss_reduction = loss_reduction(range = c(0.01, 0.5)),
+    min_n = min_n(range = c(5, 15))
+  )
+
+wf_lightgbm_final <- ajustar_modelo_bayes(
+  workflow = wf_lightgbm_tune,
+  folds = folds,
+  parametros = parametros_lightgbm
+)
+```
+
+
+## Ajuste de modelos
+
+
+```{r, eval=TRUE}
+resultado_modelos <- modeltime_nested_fit(
+  # Datos aninados
+  nested_data = tabla_anidada,
+
+  # Flujos
+  wf_arima_final,
+  wf_arima_boost_final,
+  wf_boost_prophet_final,
+  wf_ets_custom_final,
+  wf_ets_default,
+  wf_xgb_final,
+  wf_prophet_aditivo_final,
+  wf_prophet_multiplicativo_final,
+  wf_snaive,
+  wf_stlmarima,
+  wf_rf_final,           # Añadir el flujo de trabajo final de Random Forest
+  wf_lightgbm_final      # Añadir el flujo de trabajo final de LightGBM
+)
+
+resultado_modelos
+```
+
+
+```{r}
+folds_prueba <- rolling_origin(extract_nested_train_split(tabla_anidada), initial = 36, assess = 12, skip = 6)
+
+# Ejemplo de gráfico de ventanas para observar tendencias capturadas por folds
+fold_plot <- function(split) {
+  train <- analysis(split)
+  test <- assessment(split)
+  ggplot(train, aes(fecha, compras)) +
+    geom_line() +
+    geom_line(data = test, color = "red") +
+    labs(title = "Ventana de entrenamiento (negro) vs. evaluación (rojo)")
+}
+
+fold_plot(folds_prueba$splits[[1]])  # Primera ventana
+fold_plot(folds_prueba$splits[[length(folds_prueba$splits)]])  # Última ventana
+```
+
+```{r, echo=FALSE}
+write_rds(resultado_modelos, "../02-modelos/modelos_compras.Rds")
+
+resultado_modelos <- read_rds("../02-modelos/modelos_compras.Rds")
+```
+
+
+## Métricas durante entrenamiento
+
+```{r}
+resultado_modelos %>% 
+  extract_nested_test_accuracy() %>%
+  filter(!is.na(mape)) %>%  # Filtra los resultados con MAPE no NA  
+  table_modeltime_accuracy(.interactive = TRUE)
+```
+
+```{r}
+# Asigna el resultado a un objeto
+tabla_resultados_conMod <- resultado_modelos %>%
+  extract_nested_test_accuracy() %>%
+  filter(!is.na(mape)) %>%  # Filtra los resultados con MAPE no NA 
+  table_modeltime_accuracy(.interactive = FALSE)  # Desactiva la interactividad para obtener un data frame
+
+# Convierte el objeto reactable a un data frame
+tabla_resultados_conMod_df <- as.data.frame(tabla_resultados_conMod)
+
+# Reemplazar los puntos decimales por comas en las columnas especificadas
+columnas_a_transformar <- c("mae", "mape", "mase", "smape", "rmse", "rsq")
+# Reemplazar los puntos decimales por comas en las columnas especificadas
+tabla_resultados_conMod_df <- tabla_resultados_conMod_df %>%
+  mutate(across(all_of(columnas_a_transformar), ~ gsub("\\.", ",", .)))
+
+# Exporta la tabla a un archivo Excel
+write_xlsx(tabla_resultados_conMod_df, "tabla_resultados.xlsx")
+```
+
+
+
+## Pronóstico de test anidado (ASCC)
+
+
+
+```{r}
+resultado_modelos %>%
+  extract_nested_test_forecast(.id_subset = "ASCC") %>%
+  plot_modeltime_forecast(
+    .facet_ncol  = 2,
+    .interactive = TRUE
+  )
+```
+
+```{r}
+# Genera el gráfico interactivo
+grafico_interactivo <- resultado_modelos %>%
+  extract_nested_test_forecast(.id_subset = "ASCC") %>%
+  plot_modeltime_forecast(
+    .facet_ncol  = 2,
+    .interactive = TRUE
+  )
+
+# Guarda el gráfico interactivo como archivo HTML
+htmlwidgets::saveWidget(grafico_interactivo, "grafico_interactivo_ASCC.html")
+```
+
+## Pronóstico de test anidado (EPMC)
+
+```{r}
+resultado_modelos %>%
+  extract_nested_test_forecast(.id_subset = "EPMC") %>%
+  plot_modeltime_forecast(
+    .facet_ncol  = 2,
+    .interactive = TRUE
+  )
+```
+
+
+
+## Mejores modelos
+
+```{r}
+mejores_modelos <-
+  resultado_modelos %>%
+  modeltime_nested_select_best(
+    metric = "mape",
+    minimize = TRUE,
+    filter_test_forecasts = TRUE
+  )
+
+mejores_modelos %>% 
+  extract_nested_best_model_report()
+
+
+glimpse(mejores_modelos)
+```
+
+
+
+
+
+## Gráficos interactivos con mejores modelos
+
+# Tomando la lista con un único mejor modelo
+
+```{r}
+mejores_modelos %>%
+  extract_nested_test_forecast(.id_subset = "EPMC") %>%
+  plot_modeltime_forecast(
+    .facet_ncol  = 2,
+    .interactive = TRUE
+  )
+```
+
+```{r}
+# Genera el gráfico interactivo
+grafico_interactivo <- mejores_modelos %>%
+  extract_nested_test_forecast(.id_subset = "EPMC") %>%
+  plot_modeltime_forecast(
+    .facet_ncol  = 2,
+    .interactive = TRUE
+  )
+
+# Guarda el gráfico interactivo como archivo HTML
+htmlwidgets::saveWidget(grafico_interactivo, "grafico_interactivo_mejorEPMC.html")
+```
+
+
+
+## Reajuste de mejores modelos
+
+```{r}
+modelos_refit <-
+  mejores_modelos %>%
+  modeltime_nested_refit(control = control_nested_refit(verbose = FALSE))
+```
+
+## Pronóstico h = 36 (ENDG)
+
+```{r}
+modelos_refit %>% 
+  filter(agente == "EPMC") %>% 
+  #modeltime_nested_forecast(h = 60, include_actual = FALSE)
+  modeltime_nested_forecast(h = 36, include_actual = FALSE)
+```
+
+```{r}
+modelos_refit %>% 
+  filter(agente == "EPMC") %>% 
+  modeltime_nested_forecast(h = 36, include_actual = FALSE) %>% 
+  plot_modeltime_forecast()
+```
+
+
+
+
+## Exportando modelos
+
+```{r, eval=FALSE}
+write_rds(x = modelos_refit, file = "../02-modelos/modelos_compras.Rds")
+```
+
+## Prueba
+
+- Hago una prueba con el objeto previamente exportado para veriricar que se podrá distribuir el conjunto de modelos.
+
+```{r}
+modelos_compras <- read_rds("../02-modelos/modelos_compras.Rds")
+modelos_compras %>%
+  filter(agente == "EPMC") %>% 
+  modeltime_nested_forecast(h = 24, include_actual = FALSE)
+```
+
+- Exportando tabla de predicciones de ejemplo:
+
+```{r, eval=FALSE}
+prueba_pred <-
+  modelos_compras %>%
+  # filter(agente == "EMEG") %>% 
+  modeltime_nested_forecast(h = 36, include_actual = FALSE) %>% 
+  select(agente, fecha = .index, compras = .value, limite_inf = .conf_lo,
+         limite_sup = .conf_hi) %>% 
+  separate(agente, into = c("agente", "mercado"), sep = "_") %>% 
+  select(-mercado)
+
+write_csv(prueba_pred, file = "predicciones_contratacion_comprador.csv")
+```
+
+
+
+
+

@@ -1,0 +1,470 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Predicción de riesgo de adjudicación"
+output:
+  html_document:
+    theme: cosmo
+    css: estilo.css
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center")
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(plotly)
+library(bonsai)
+library(tidymodels)
+library(C50)
+library(sparklyr)
+library(ranger)
+library(themis)
+library(modeltime)
+library(tidyverse)
+library(timetk)
+library(xgboost)
+library(dials)
+library(doParallel)
+library(caret)
+library(DALEX)
+library(DALEXtra)
+library(dplyr)
+library(yardstick)
+
+# Funciones
+
+source("../03-api-plumber/funciones.R", encoding = "UTF-8")
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+# Datos 
+
+```{r}
+datoscsv <-
+  read_csv("tabla_modelos_2.csv")
+
+datoscsv %>% head()
+```
+
+```{r}
+datos <- tablaModelos(datoscsv)
+
+datos %>% head()
+```
+
+# Distribución target
+
+```{r}
+datos %>%
+  count(target)
+```
+
+# Modelación
+
+```{r}
+datos_modelo <-
+  datos %>%
+  select(-c(nmConvocatoria,
+            EnergiaAdjudicada,
+            CodFranja))
+
+# Partición inicial
+set.seed(2023)
+my_split <-
+  initial_split(data = datos_modelo,
+                prop = 0.80,
+                strata = target)
+
+df_train <- training(my_split)
+df_test <- testing(my_split)
+
+```
+
+```{r}
+# Validación cruzada con k = 5
+set.seed(2023)
+folds <- vfold_cv(data = df_train,
+                  #prop = 0.80,
+                  strata = target,
+                  v = 5)
+
+# Receta 1
+receta1 <-
+  recipe(target ~ ., data = df_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_novel(Condicion, new_level = "NEW_CATEGORY") %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>% 
+  step_normalize(all_numeric_predictors()) %>%
+  step_downsample(target)
+
+# Receta 2
+receta2 <-
+  recipe(target ~ ., data = df_train) %>%
+  step_impute_median(all_numeric_predictors()) %>%
+  step_impute_mode(all_nominal_predictors()) %>%
+  step_novel(Condicion, new_level = "NEW_CATEGORY") %>%
+  step_YeoJohnson(all_numeric_predictors()) %>%
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) %>%
+  step_normalize(all_numeric_predictors()) %>%
+  step_smote(target)
+```
+
+
+```{r}
+
+# Modelo 
+model_xgboost <- boost_tree(
+  tree_depth = tune(),
+  trees = tune(),
+  learn_rate = tune(),
+  mtry = tune(),
+  min_n = tune(),
+  loss_reduction = tune(),
+  sample_size = tune(),
+  stop_iter = 50,
+  mode = "classification"
+) %>%
+  set_engine("xgboost", 
+             booster = "gbtree", 
+             objective = "multi:softprob",
+             verbosity = 1,
+             num_class = 3,
+             eval_metric = "mlogloss",
+             lambda = 1.0,        # Regularización intermedia
+             alpha = 0.3,         # Regularización ligera
+             max_delta_step = 1,  # Control de crecimiento de probabilidades 
+             nthread = 4) 
+
+# Grid de hiperparámetros
+
+my_grid <- grid_latin_hypercube(
+  tree_depth(range = c(3L, 5L)),       
+  trees(range = c(50, 150)),           
+  learn_rate(range = c(0.01, 0.1)),    
+  mtry(range = c(3, 10)),              
+  min_n(range = c(10, 25)),            
+  loss_reduction(range = c(0, 1)),     
+  sample_size = sample_prop(range = c(0.7, 0.9)),
+  size = 15
+)
+
+# Conjunto de modelos y recetas
+workflowset_modelos <-
+  workflow_set(
+    preproc = list(
+      rec1 = receta1,
+      rec2 = receta2
+    ),
+    models = list(mxgb = model_xgboost)
+  )
+
+# Configuración del tuning
+grid_ctrl <-
+  control_grid(
+    save_pred = TRUE,
+    parallel_over = "everything",
+    save_workflow = TRUE
+  )
+
+# Configurar estrategia de configuración a 'sequential'
+options(parallelly.makeNodePSOCK.setup_strategy = "sequential")
+
+# Registrar clúster con 2 núcleos (ajusta según sea necesario)
+registerDoParallel(cores = 2)
+
+# Resultados
+grid_results <-
+   workflowset_modelos %>%
+   workflow_map(
+     seed = 2023,
+     resamples = folds,
+     grid = my_grid,
+     control = grid_ctrl,
+     metrics = metric_set(roc_auc, accuracy, f_meas),
+     verbose = TRUE
+   )
+
+stopImplicitCluster()
+
+# Exportando grid del tuning:
+#write_rds(x = grid_results, file = "../02-modelos/grid_xgboost_nuevo.rds")
+write_rds(x = grid_results, file = "../02-modelos/grid_xgboost_nuevo_norigido.rds")
+```
+
+# Mejor modelo
+
+```{r}
+#grid_results <- read_rds("../02-modelos/grid_xgboost_nuevo.rds")
+grid_results <- read_rds("../02-modelos/grid_xgboost_nuevo_norigido.rds")
+
+```
+
+
+- Mejores hiperparámetros:
+
+```{r}
+best_results_inter <-
+  grid_results %>%
+  extract_workflow_set_result("rec2_mxgb") %>%
+  select_best(metric = "roc_auc")
+
+best_results_inter
+```
+
+
+## Métricas
+
+```{r, eval=FALSE}
+doParallel::registerDoParallel()
+
+xgb_results_final <-
+  grid_results %>%
+  extract_workflow("rec2_mxgb") %>%
+  finalize_workflow(best_results_inter) %>%
+  last_fit(split = my_split)
+
+doParallel::stopImplicitCluster()
+
+best_results_inter
+```
+
+- Exportando modelo con mejores hiperparámetros:
+
+```{r, eval=FALSE}
+write_rds(x = xgb_results_final,
+          file = "../02-modelos/best_xgboost_nuevo_norigido.rds")
+```
+
+- Resultados del modelo:
+
+```{r}
+xgb_results_final <- read_rds("../02-modelos/best_xgboost_nuevo_norigido.rds")
+```
+
+- Accuracy:
+
+```{r}
+xgb_results_final %>% 
+  collect_predictions() %>% 
+  bal_accuracy(truth = target, estimate = .pred_class)
+```
+
+- Matriz de confusión:
+
+```{r}
+xgb_results_final %>% 
+  collect_predictions() %>% 
+  conf_mat(truth = target, estimate = .pred_class) %>% 
+  autoplot(type = "heatmap") +
+  scale_fill_viridis_c()
+  # Guardar la gráfica en formato PNG
+  ggsave("confusion_matrix_norigido.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+  ggsave("confusion_matrix_norigido.pdf", width = 10, height = 7)
+```
+
+- Curvas ROC:
+
+```{r}
+xgb_results_final %>% 
+  collect_predictions() %>%
+  roc_curve(truth = target, .pred_COMPLETA:`.pred_NO ADJUDICADA`) %>%
+  ggplot(aes(1 - specificity, sensitivity, color = .level)) +
+  geom_abline(slope = 1, color = "gray50", lty = 2, alpha = 0.8) +
+  geom_path(size = 1.5, alpha = 0.7) +
+  labs(color = NULL) +
+  coord_fixed()
+  # Guardar la gráfica en formato PNG
+  ggsave("ROC_plot_norigido.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+  ggsave("ROC_plot_norigido.pdf", width = 10, height = 7)
+```
+
+## Reporte de métricas
+
+```{r}
+confusionMatrix(
+  xgb_results_final %>%
+    collect_predictions() %>%
+    pull(.pred_class),
+  xgb_results_final %>%
+    collect_predictions() %>%
+    pull(target)
+)
+```
+
+
+```{r}
+# Guardado de la matriz de confusión
+# Aquí
+
+# Calcular la matriz de confusión
+conf_matrix <- confusionMatrix(
+  xgb_results_final %>%
+    collect_predictions() %>%
+    pull(.pred_class),
+  xgb_results_final %>%
+    collect_predictions() %>%
+    pull(target)
+)
+
+# Convertir las estadísticas a un formato legible
+conf_matrix_summary <- capture.output(print(conf_matrix))
+
+# Guardar el resultado en un archivo .txt
+writeLines(conf_matrix_summary, "metrics_norigido.txt")
+```
+
+
+
+## Ajuste final
+
+```{r, eval=FALSE}
+doParallel::registerDoParallel()
+
+set.seed(2023)
+xgb_final <- 
+  grid_results %>% 
+  extract_workflow("rec2_mxgb") %>% 
+  finalize_workflow(best_results_inter) %>% 
+  fit(data = datos_modelo)
+
+doParallel::stopImplicitCluster()
+```
+
+- Exportando modelo final: con este modelo se puede hacer predicciones.
+
+```{r, eval=FALSE}
+write_rds(x = xgb_final,
+          file = "../02-modelos/modelo_xgboost_final_nuevo_norigido.rds")
+```
+
+# Interpretación del modelo
+
+```{r}
+xgb_final <- read_rds("../02-modelos/modelo_xgboost_final_nuevo_norigido.rds")
+```
+
+
+## Importancia de variables
+
+```{r, fig.width=8, fig.height=6}
+
+prueba <-
+  explain_tidymodels(xgb_final,
+                     data = datos_modelo %>% select(-target),
+                     y = as.factor(datos_modelo$target))
+
+set.seed(2023)
+modelo_var_imp <- model_parts(prueba)
+
+p <-
+  modelo_var_imp %>%
+  plot()
+
+p
+```
+
+## PDP Año
+
+```{r}
+set.seed(2022)
+pdp_Año <- model_profile(explainer = prueba, 
+                        variables = c("Año"))
+
+p1 <-
+  plot(pdp_Año,
+       variables = "Año") +
+  ggtitle("PDP - Año") +
+  labs(subtitle = "")
+
+ggplotly(p1)
+
+# Guardar la gráfica en formato PNG
+ggsave("PDP_anyo_norigido.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+ggsave("PDP_anyo_norigido.pdf", width = 10, height = 7)
+```
+
+## PDP Precio Monomio
+
+```{r}
+set.seed(2022)
+pdp_PrecioMonomio <- model_profile(explainer = prueba, 
+                        variables = c("PrecioMonomio"))
+
+p2 <-
+  plot(pdp_PrecioMonomio,
+       variables = "PrecioMonomio") +
+  ggtitle("PDP - Precio Monomio") +
+  labs(subtitle = "")
+
+ggplotly(p2)
+
+# Guardar la gráfica en formato PNG
+ggsave("PDP_precioMonomio.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+ggsave("PDP_precioMonomio.pdf", width = 10, height = 7)
+```
+
+## PDP Energía Ofertada
+
+```{r}
+set.seed(2022)
+pdp_EnergiaOfertada <- model_profile(explainer = prueba, 
+                        variables = c("EnergiaOfertada"))
+
+p3 <- 
+  plot(pdp_EnergiaOfertada, 
+     variables = "EnergiaOfertada") +
+  ggtitle("PDP - Energía Ofertada") +
+  labs(subtitle = "") 
+
+ggplotly(p3)
+# Guardar la gráfica en formato PNG
+ggsave("PDP_enerOfertada.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+ggsave("PDP_enerOfertada.pdf", width = 10, height = 7)
+```
+
+## PDP Energía Solicitada
+
+```{r}
+set.seed(2022)
+pdp_EnergiaSolicitada <- model_profile(explainer = prueba, 
+                        variables = c("EnergiaSolicitada"))
+
+p4 <-
+  plot(pdp_EnergiaSolicitada,
+       variables = "EnergiaSolicitada") +
+  ggtitle("PDP - Energía Solicitada") +
+  labs(subtitle = "")
+
+ggplotly(p4)
+# Guardar la gráfica en formato PNG
+ggsave("PDP_enerAsociada.png", width = 10, height = 7)
+
+# Guardar la gráfica en formato PDF
+ggsave("PDP_enerAsociada.pdf", width = 10, height = 7)
+```
+

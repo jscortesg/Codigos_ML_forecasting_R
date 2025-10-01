@@ -1,0 +1,220 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Predicción de riesgo de adjudicación"
+output:
+  html_document:
+    theme: cosmo
+    css: estilo.css
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center")
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(tidymodels)
+library(themis)
+library(doParallel)
+library(caret)
+library(DALEX)
+library(DALEXtra)
+library(patchwork)
+
+# Funciones
+
+source("../03-api-plumber/funciones.R", encoding = "UTF-8")
+
+# Funciones
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+# Datos 
+
+## Funciones
+
+- Función para conversión de unidades. Esto se hace con la finalidad de garantizar que el modelo siempre reciba las variables en Megavatios, ya que con estas unidades fue entrenado.
+
+```{r}
+conversion <- function(x, unidad) {
+  unidad = str_to_upper(unidad)
+  if (unidad == "GWH") {
+    res = x * 1000
+  } else if (unidad == "MWH") {
+    res = x
+  } else if (unidad == "KWH") {
+    res = x / 1000
+  }
+  return(res)
+}
+
+conversion <- Vectorize(conversion)
+```
+
+- Esta función realiza conversión necesaria sobre las variables de energía y retorna un dataframe con los datos necesarios para realizar predicciones.
+
+```{r}
+nuevosDatos <- function(x) {
+  filas = nrow(x)
+  res = x %>%
+    mutate(across(
+      c(
+        año,
+        mes,
+        EnergiaOfertadaMinima,
+        EnergiaOfertadaMaxima,
+        EnergiaSolicitada,
+        PrecioMonomioMinimo,
+        PrecioMonomioMaximo
+      ),
+      as.numeric
+    ),
+    across(
+      c(
+        EnergiaOfertadaMinima,
+        EnergiaOfertadaMaxima,
+        EnergiaSolicitada
+      ),
+      ~ conversion(., unidad = UnidadesEnergia_Name)
+    )) %>%
+    rename(
+      Año = año,
+      Mes = mes,
+      idTipoModalidad = IDTipoModalidad_Name,
+      CodAgenteComprador = CodAgenteComprador_Name,
+      CodAgenteVendedor = CodAgenteVendedor_Name,
+      idTipoOferta = IDTipoOferta_Name,
+      idTipoMercado = IDTipoMercado_Name,
+      Condicion = Condicion_Name
+    ) %>%
+    rowwise() %>%
+    mutate(EnergiaOfertada = list(
+      seq(
+        from = EnergiaOfertadaMinima,
+        to = EnergiaOfertadaMaxima,
+        length.out = 10 #if_else(filas > 100, true = 50, false = 100)
+      )
+    )) %>%
+    ungroup() %>%
+    unnest() %>%
+    rowwise() %>%
+    mutate(PrecioMonomio = list(
+      seq(
+        from = PrecioMonomioMinimo,
+        to = PrecioMonomioMaximo,
+        length.out = 10 #if_else(filas > 100, true = 50, false = 100)
+      )
+    )) %>%
+    ungroup() %>%
+    unnest()
+  return(res)
+}
+```
+
+## Datos nuevos
+
+
+```{r}
+nuevos_datos <- read_csv2("data/ImputMDS.csv",
+                          col_types = cols(.default = col_character())) %>% 
+  nuevosDatos() 
+
+nuevos_datos %>% head()
+```
+
+# Cargando modelo
+
+```{r}
+modelo <- read_rds("../02-modelos/modelo_xgboost_final_nuevo_norigido.rds")
+```
+
+# Predicciones
+
+## Tabla de predicciones
+
+
+```{r}
+datoscsv <-
+  read_csv("tabla_modelos_2.csv") #read_csv("tabla_modelos.csv")
+
+datoscsv %>% head()
+```
+
+```{r}
+datos <- tablaModelos(datoscsv)
+
+datos %>% head()
+
+colnames(datos)
+```
+
+
+```{r}
+colnames(nuevos_datos)
+```
+
+```{r}
+unique(nuevos_datos$Año)
+```
+
+
+```{r}
+# Tiempo de ejecución máximo: 2.5 minutos
+predicciones <- predict(modelo, new_data = nuevos_datos, type = "prob")
+tabla_pred <- bind_cols(nuevos_datos, predicciones) 
+```
+
+```{r}
+unique(tabla_pred $ Año)
+
+colnames(tabla_pred)
+```
+
+# Predicción final
+
+```{r}
+tablaPredicciones <-
+  tabla_pred %>%
+  group_by(nombreconvocatoria, Año, Mes, Condicion) %>%
+  mutate(max_completa = max(.pred_COMPLETA)) %>%
+  ungroup() %>%
+  filter(.pred_COMPLETA == max_completa) %>%
+  group_by(nombreconvocatoria, Año, Mes, Condicion) %>%
+  mutate(max_precio = max(PrecioMonomio)) %>%
+  ungroup() %>%
+  filter(PrecioMonomio == max_precio) %>%
+  distinct(nombreconvocatoria, Año, Mes, Condicion, .keep_all = TRUE) %>%
+  select(-c(max_completa, max_precio)) %>%
+  rename(
+    cantidadOfertaOptima = EnergiaOfertada,
+    precioOfertaOptimo = PrecioMonomio,
+    probabilidadAdjudicacionCompleta = .pred_COMPLETA,
+    probabilidadAdjudicacionIncompleta = .pred_INCOMPLETA,
+    probabilidadNoAdjudicacion = `.pred_NO ADJUDICADA`
+  )
+
+tablaPredicciones
+```
+
+# Exportar tablaPredicciones como csv
+
+```{r}
+# Exportar tablaPredicciones como un archivo CSV
+write.csv(tablaPredicciones, file = "tablaPredicciones_nueva_norigida.csv", row.names = FALSE)
+
+# Mensaje para confirmar
+cat("El archivo 'tablaPredicciones_nueva_norigida.csv' se ha exportado exitosamente.")
+```
+

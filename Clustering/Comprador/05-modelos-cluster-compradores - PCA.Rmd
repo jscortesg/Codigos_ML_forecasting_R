@@ -1,0 +1,267 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Modelos clúster compradores"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(lubridate)
+library(readxl)
+library(janitor)
+library(cluster)
+library(fastDummies)
+library(ggplot2)
+library(reshape2)
+library(FactoMineR)
+library(factoextra)
+library(gridExtra)
+library(parallel)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+
+source("../03-api-plumber/indexLicitaciones.R", encoding = "UTF-8")
+source("../03-api-plumber/tablaComprador.R", encoding = "UTF-8")
+```
+
+# Metodología general
+
+- Estructuración de base de datos específica para cada análisis (agentes compradores y vendedores).
+- Distancias matemáticas consideradas para medir la similitud entre agentes:
+  - Distacia Euclidiana
+  - Distancia de Manhattan
+  - Distancia de Gower
+- Algoritmos de clúster comparados durante el análisis (con diferente k):
+  - K-means
+  - K-medoids
+  - Clúster jerárquico
+  - Clúster basado en modelos
+  - Clustering fuzzy
+- Cluster elegido: "Datos sin riesgo - k-medoids = 3"
+
+# Datos con riesgo {.tabset .tabset-fade .tabset-pills}
+
+```{r}
+df_precios <- read_csv2("data_precios_indexados_2.csv", col_types = cols(PrecioIndexado = "c"))
+df_licitaciones <- read_csv2("Licitaciones_2.csv")
+
+df_total <-
+  indexLicitaciones(df_precios = df_precios, df_licitaciones = df_licitaciones)
+
+df_compradores <- tablaComprador(data = df_total)
+df_compradores
+```
+
+## Evaluación de PCA
+
+```{r}
+# Calcular la matriz de correlación
+correlation_matrix <- cor(df_compradores %>% select_if(is.numeric))
+
+# Imprimir la matriz de correlación
+print(correlation_matrix)
+
+# Crear un mapa de calor de la matriz de correlación
+
+
+# Crear un mapa de calor de la matriz de correlación
+correlation_matrix_melted <- melt(correlation_matrix)
+grafico_correlacion <- ggplot(data = correlation_matrix_melted, aes(x = Var1, y = Var2, fill = value)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", midpoint = 0, limit = c(-1, 1), space = "Lab", name = "Correlación") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, vjust = 1, hjust = 1))
+
+# Guardar la gráfica como PNG
+ggsave("grafico_correlacion_2Clusters.png", plot = grafico_correlacion, width = 10, height = 8)
+
+# Guardar la gráfica como PDF
+ggsave("grafico_correlacion_2Clusters.pdf", plot = grafico_correlacion, width = 10, height = 8)
+```
+
+
+# Silhouette score revisado
+
+```{r}
+# Escalar los datos
+df_cluster_vendedores_scaled <- df_compradores %>%
+  select(where(is.numeric)) %>%
+  scale() %>%
+  na.omit()
+
+# Paralelización
+cl <- makeCluster(detectCores() - 1)
+clusterEvalQ(cl, {
+  library(cluster)
+  library(factoextra)
+})
+clusterExport(cl, "df_cluster_vendedores_scaled")
+
+# Evaluar diferentes métodos de clustering
+methods <- c("kmeans", "pam", "clara")
+results <- parLapply(cl, methods, function(method) {
+  fviz_nbclust(df_cluster_vendedores_scaled, FUNcluster = get(method), method = "silhouette", k.max = 15)
+})
+
+stopCluster(cl)
+
+# Guardar gráficos en una lista
+plots <- list()
+for (i in 1:length(methods)) {
+  plots[[i]] <- results[[i]] + labs(title = paste("Número óptimo de grupos -", methods[i]))
+}
+
+# Combinar gráficos en una sola visualización
+grid.arrange(grobs = plots, ncol = 2)
+```
+
+
+```{r}
+# Supongamos que df_vendedores es tu conjunto de datos original
+# Escalar los datos
+df_cluster_vendedores_scaled <- df_compradores %>%
+  select_if(is.numeric) %>%
+  scale()
+
+# Aplicar PCA
+pca_result <- PCA(df_cluster_vendedores_scaled, graph = FALSE)
+
+# Seleccionar los primeros 4 componentes principales
+df_pca <- pca_result$ind$coord[, 1:2]
+
+# Evaluar el índice de Silhouette para diferentes números de clusters usando k-medoids
+silhouette_results <- fviz_nbclust(df_pca, pam, method = "silhouette", k.max = 15)
+
+# Extraer los valores de Silhouette
+silhouette_scores <- silhouette_results$data$y
+
+# Encontrar el mejor número de clusters basado en el índice de Silhouette
+best_k <- silhouette_results$data$clusters[which.max(silhouette_scores)]
+
+# Aplicar k-medoids con el mejor número de clusters
+kmedoids_best <- pam(df_pca, k = as.numeric(best_k))
+
+# Visualizar la varianza explicada por cada componente principal
+varianza_explicada_plot <- fviz_eig(pca_result, addlabels = TRUE, ylim = c(0, 50)) +
+  labs(title = "Varianza Explicada por Componentes Principales")
+
+# Visualizar los datos en el espacio de los primeros dos componentes principales
+pca_ind_plot <- fviz_pca_ind(pca_result, geom.ind = "point", col.ind = "cos2", 
+                             gradient.cols = c("#00AFBB", "#E7B800", "#FC4E07"),
+                             repel = TRUE) +
+  labs(title = "Visualización de Datos en el Espacio de los Componentes Principales")
+
+# Visualizar el clustering con el mejor número de clusters
+kmedoids_plot <- fviz_cluster(kmedoids_best, data = df_pca) + labs(title = paste("K-medoids Clustering (k =", best_k, ")"))
+
+# Mostrar el índice de Silhouette para diferentes números de clusters
+silhouette_plot <- ggplot(silhouette_results$data, aes(x = clusters, y = y)) +
+  geom_line() +
+  geom_point() +
+  geom_text(aes(x = best_k, y = max(silhouette_scores), label = round(max(silhouette_scores), 2)),
+            vjust = -1, color = "red", size = 5) +
+  labs(title = "Índice de Silhouette para Diferentes Números de Clusters", x = "Número de Clusters (k)", y = "Índice de Silhouette")
+
+# Mostrar todas las gráficas en una sola página
+grid.arrange(varianza_explicada_plot, pca_ind_plot, kmedoids_plot, silhouette_plot, ncol = 2)
+
+# Crear una lista de gráficos
+plots <- list(varianza_explicada_plot, pca_ind_plot, kmedoids_plot, silhouette_plot)
+
+# Guardar la gráfica combinada como PNG
+png("graficas_combinadas_comprador.png", width = 1600, height = 1200)
+grid.arrange(grobs = plots, ncol = 2)
+dev.off()
+
+# Guardar la gráfica combinada como PDF
+pdf("graficas_combinadas_comprador.pdf", width = 16, height = 12)
+grid.arrange(grobs = plots, ncol = 2)
+dev.off()
+```
+
+
+
+# K-medoids (k=3) {.tabset .tabset-fade .tabset-pills}
+
+## Clúster k-medoids (k=3)
+
+
+```{r}
+# Supongamos que df_compradores es tu conjunto de datos original
+# Escalar los datos
+df_cluster_compradores_scaled <- df_compradores %>%
+  select_if(is.numeric) %>%
+  scale()
+
+# Aplicar PCA
+pca_result <- PCA(df_cluster_compradores_scaled, graph = FALSE)
+
+# Seleccionar los primeros 2 componentes principales
+df_pca <- pca_result$ind$coord[, 1:2]
+```
+
+```{r}
+# Ajustar el modelo k-medoids con k = 3
+set.seed(2022)
+kmedoids_compradores <- pam(df_pca, k = 3)
+
+# Añadir los clusters al dataframe original
+df_compradores$cluster <- kmedoids_compradores$clustering
+
+# Mostrar las primeras filas del dataframe con los clusters
+df_compradores %>% head()
+```
+
+```{r}
+# Resumen de los centros de los clusters
+kmedoids_compradores$medoids %>%
+  as.data.frame() %>% 
+  rownames_to_column(var = "Grupo")
+```
+
+
+### Resumen de grupos
+
+```{r}
+df_compradores %>% 
+  filter(cluster == 1) %>% 
+  pull(new_id_comprador)
+```
+
+```{r}
+df_compradores %>% 
+  filter(cluster == 2) %>% 
+  pull(new_id_comprador)
+```
+
+```{r}
+df_compradores %>% 
+  filter(cluster == 3) %>% 
+  pull(new_id_comprador)
+```
+
+```{r}
+# Guardar el modelo ajustado
+#write_rds(kmedoids_compradores, file = "../02-modelos/modelo_clusterC_PCA.rds")
+saveRDS(list(
+  kmedoids = kmedoids_compradores,
+  pca_result = pca_result,
+  scaling_params = list(center = attr(df_cluster_compradores_scaled, "scaled:center"),
+                       scale = attr(df_cluster_compradores_scaled, "scaled:scale")),
+                       data_train = df_pca
+), "../02-modelos/modelo_clusterC_PCA.rds")
+```

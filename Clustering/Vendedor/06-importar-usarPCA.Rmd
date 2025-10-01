@@ -1,0 +1,85 @@
+---
+title: "Contratos a largo plazo - EPM"
+subtitle: "Segmentación de vendedores - Modelo K-medoids (k=2)"
+output:
+  html_document:
+    theme: cosmo
+    df_print: paged
+    code_folding: hide
+    toc: true
+    toc_float:
+      smooth_scroll: false
+      collapsed: false
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE,
+                      fig.align = "center", eval = TRUE)
+
+# Bibliotecas
+library(tidyverse)
+library(DT)
+library(cluster)
+library(FactoMineR)
+library(factoextra)
+library(plotly)
+library(clue)
+
+# Tema ggplot2
+theme_set(theme_minimal())
+```
+
+
+```{r}
+#source("funciones/indexLicitaciones.R", encoding = "UTF-8")
+source("../03-api-plumber/indexLicitaciones.R", encoding = "UTF-8")
+#source("funciones/tablaComprador.R", encoding = "UTF-8")
+source("../03-api-plumber/tablaVendedor.R", encoding = "UTF-8")
+```
+
+
+# Carga del modelo entrenado y clustering con tablas precios_indexados_2 y Licitaciones_2
+
+```{r}
+# Cargar modelo pre-entrenado
+modelo_kmedoids <- read_rds("../02-modelos/modelo_clusterV_PCA.rds")
+
+# Cargar y procesar datos
+df_precios <- read_csv2("data_precios_indexados_2.csv", col_types = cols(PrecioIndexado = "c"))
+df_licitaciones <- read_csv2("Licitaciones_2.csv")
+df_total <- indexLicitaciones(df_precios, df_licitaciones)
+df_vendedores <- tablaVendedor(df_total) %>% drop_na()  # Limpieza de NA
+```
+
+
+### Aplicación de clustering a df_compradores
+
+```{r}
+df_scaled <- df_vendedores %>% select_if(is.numeric) %>% scale()
+pca_result <- PCA(df_scaled, graph = FALSE)
+df_pca_plot <- as.data.frame(pca_result$ind$coord[, 1:2])
+df_vendedores$cluster <- as.integer(cl_predict(modelo_kmedoids$kmedoids, newdata = df_pca_plot))
+```
+
+
+### Detalle por cluster
+
+
+```{r}
+# Función para generar tablas por cluster
+mostrar_cluster <- function(n) {
+  df_vendedores %>% 
+    filter(cluster == n) %>% 
+    select(-cluster) %>% 
+    datatable(options = list(scrollX = TRUE, pageLength = 5))
+}
+
+# Mostrar clusters 1 y 2
+mostrar_cluster(1)
+mostrar_cluster(2)
+```
+
+```{r}
+write_csv(df_compradores, "resultados_clusters_vendedor.csv")
+```
+
